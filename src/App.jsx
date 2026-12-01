@@ -28,6 +28,8 @@ import {
   Layers,
   Copy,
   Check,
+  SlidersHorizontal,
+  X,
 } from "lucide-react";
 import AiLyricBot from "./AiLyricBot";
 import { loadTakesForSong, saveTakeToDb, deleteTakeFromDb } from "./audioDb";
@@ -475,6 +477,12 @@ const DEFAULT_SONG = {
 
 export default function App() {
   const [view, setView] = useState("dashboard");
+
+  // One-at-a-time active feature per step (null = clean editor/prompter view)
+  const [activeStep1Feature, setActiveStep1Feature] = useState("rhyme");
+  const [activeStep2Feature, setActiveStep2Feature] = useState("progression");
+  const [activeStep3Feature, setActiveStep3Feature] = useState("recorder");
+  const [featuresMenuOpen, setFeaturesMenuOpen] = useState(true);
 
   const [songs, setSongs] = useState(() => {
     const saved = localStorage.getItem("songwriter_studio_songs");
@@ -1049,6 +1057,73 @@ export default function App() {
     activeSong.sections.find((s) => s.id === focusedSectionId) ||
     activeSong.sections[0];
 
+  const step1Features = [
+    { id: "rhyme", label: songLang === "tl" ? "Tugma at Kasingkahulugan" : "Rhyme & Synonym Finder" },
+    { id: "ai", label: songLang === "tl" ? "AI Lyric Helper" : "AI Lyric Assistant" },
+    { id: "mood", label: songLang === "tl" ? "Salitang May Emosyon" : "Mood Word Bank" },
+    { id: "scraps", label: songLang === "tl" ? "Baul ng Linya (Scraps)" : "Line Parking Lot" },
+  ];
+
+  const step2Features = [
+    { id: "progression", label: "Progression Idea" },
+    { id: "chords", label: capoFret > 0 ? `Capo ${capoFret} Chord Shapes` : "Chord Grid" },
+  ];
+
+  const step3Features = [
+    { id: "recorder", label: "Record Song Take" },
+    { id: "reference", label: "Progression & Chord Reference" },
+  ];
+
+  const renderFeaturesSelector = (items, activeFeature, setActiveFeature) => (
+    <div className="tool-box features-tab-wrap">
+      <div className="features-tab-header">
+        <h3 style={{ margin: 0 }}>
+          <SlidersHorizontal size={15} /> Features
+        </h3>
+        <div style={{ display: "flex", gap: "6px" }}>
+          {activeFeature && (
+            <button
+              type="button"
+              className="feature-hide-btn"
+              onClick={() => setActiveFeature(null)}
+              title="Close active feature"
+            >
+              <X size={13} /> Hide
+          </button>
+          )}
+          <button
+            type="button"
+            className={`feature-tab-toggle-btn ${featuresMenuOpen ? "is-open" : ""}`}
+            onClick={() => setFeaturesMenuOpen((o) => !o)}
+          >
+            {featuresMenuOpen ? "Close Tab" : "Open Tab"}
+          </button>
+        </div>
+      </div>
+
+      {featuresMenuOpen && (
+        <div className="features-list">
+          {items.map((item) => {
+            const isSelected = activeFeature === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`feature-list-btn ${isSelected ? "active" : ""}`}
+                onClick={() =>
+                  setActiveFeature((prev) => (prev === item.id ? null : item.id))
+                }
+              >
+                <span>{item.label}</span>
+                <span>{isSelected ? "Close" : "Open"}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+
   const dashboardSteps = [
     {
       title: "Write the Words",
@@ -1179,15 +1254,17 @@ export default function App() {
                   setFocusedSectionId(section.id);
                   recordCaretPosition(section.id, e.currentTarget);
                 }}
-                onBlur={(e) => recordCaretPosition(section.id, e.currentTarget)}
-                onClick={(e) => recordCaretPosition(section.id, e.currentTarget)}
-                onMouseUp={(e) => recordCaretPosition(section.id, e.currentTarget)}
-                onTouchEnd={(e) => {
+                onPointerDown={(e) => {
+                  setFocusedSectionId(section.id);
                   const target = e.currentTarget;
-                  setTimeout(() => recordCaretPosition(section.id, target), 0);
+                  requestAnimationFrame(() =>
+                    recordCaretPosition(section.id, target)
+                  );
                 }}
+                onClick={(e) => recordCaretPosition(section.id, e.currentTarget)}
                 onSelect={(e) => recordCaretPosition(section.id, e.currentTarget)}
                 onKeyUp={(e) => recordCaretPosition(section.id, e.currentTarget)}
+                onInput={(e) => recordCaretPosition(section.id, e.currentTarget)}
                 onChange={(e) => {
                   recordCaretPosition(section.id, e.currentTarget);
                   updateSectionLyrics(section.id, e.target.value);
@@ -1447,6 +1524,8 @@ export default function App() {
                         type="button"
                         className="btn-secondary"
                         onClick={() => {
+                          setActiveStep1Feature("rhyme");
+                          setFeaturesMenuOpen(true);
                           setRhymeMode("perfect");
                           setRhymeQuery(flow.prevWord);
                         }}
@@ -1463,175 +1542,195 @@ export default function App() {
 
             {renderLyricEditor(
               songLang === "tl"
-                ? "Step 1: Isulat muna ang liriko (walang chords). I-click ang tugma o kasingkahulugan sa kanan..."
-                : "Step 1: Write lyrics only first. Click any rhyme or synonym on the right to insert..."
+                ? "Step 1: Isulat muna ang liriko (walang chords). Pumili ng feature sa kanan para magbukas ng tool..."
+                : "Step 1: Write lyrics only first. Pick a feature on the right to open one tool at a time..."
             )}
           </main>
 
           <aside className="tools-panel">
-            <AiLyricBot
-              language={songLang}
-              sectionType={focusedSection?.type || "VERSE"}
-              onInsertLines={(lines) => appendToActiveSection(lines)}
-            />
+            {renderFeaturesSelector(
+              step1Features,
+              activeStep1Feature,
+              setActiveStep1Feature
+            )}
 
-            <div className="tool-box">
-              <h3>
-                <Search size={15} />{" "}
-                {songLang === "tl"
-                  ? "Tugma at Kasingkahulugan"
-                  : "Rhyme & Synonym Finder"}
-              </h3>
-              <div className="rhyme-search-row">
-                <input
-                  className="rhyme-input"
-                  value={rhymeQuery}
-                  onChange={(e) => setRhymeQuery(e.target.value)}
-                  placeholder={
-                    songLang === "tl"
-                      ? "Mag-type ng salita (hal. mahal, gabi)..."
-                      : "Type a word..."
-                  }
-                />
-              </div>
-              <div className="rhyme-tabs">
-                <button
-                  type="button"
-                  className={`rhyme-tab ${
-                    rhymeMode === "perfect" ? "active" : ""
-                  }`}
-                  onClick={() => setRhymeMode("perfect")}
-                >
-                  {songLang === "tl" ? "Tugma" : "Perfect"}
-                </button>
-                <button
-                  type="button"
-                  className={`rhyme-tab ${rhymeMode === "near" ? "active" : ""}`}
-                  onClick={() => setRhymeMode("near")}
-                >
-                  {songLang === "tl" ? "Patinig" : "Near"}
-                </button>
-                <button
-                  type="button"
-                  className={`rhyme-tab ${
-                    rhymeMode === "meaning" ? "active" : ""
-                  }`}
-                  onClick={() => setRhymeMode("meaning")}
-                >
-                  {songLang === "tl" ? "Kasingkahulugan" : "Synonym"}
-                </button>
-              </div>
+            {activeStep1Feature === "ai" && (
+              <AiLyricBot
+                language={songLang}
+                sectionType={focusedSection?.type || "VERSE"}
+                onInsertLines={(lines) => appendToActiveSection(lines)}
+              />
+            )}
 
-              {rhymeLoading ? (
-                <div className="rhyme-status">Searching...</div>
-              ) : rhymes.length === 0 ? (
-                <div className="rhyme-status">
-                  No matches for &ldquo;{rhymeQuery}&rdquo;. Try another word or
-                  tab.
+            {activeStep1Feature === "rhyme" && (
+              <div className="tool-box">
+                <h3>
+                  <Search size={15} />{" "}
+                  {songLang === "tl"
+                    ? "Tugma at Kasingkahulugan"
+                    : "Rhyme & Synonym Finder"}
+                </h3>
+                <div className="rhyme-search-row">
+                  <input
+                    className="rhyme-input"
+                    value={rhymeQuery}
+                    onChange={(e) => setRhymeQuery(e.target.value)}
+                    placeholder={
+                      songLang === "tl"
+                        ? "Mag-type ng salita (hal. mahal, gabi)..."
+                        : "Type a word..."
+                    }
+                  />
                 </div>
-              ) : (
-                <div className="rhyme-chips">
-                  {rhymes.map((item) => (
-                    <button
-                      key={item.word}
-                      type="button"
-                      className="rhyme-chip"
-                      onClick={() => appendToActiveSection(item.word)}
-                      title="Click to insert into active section"
-                    >
-                      {item.word}
-                      {item.numSyllables ? (
-                        <span className="rhyme-syl">
-                          {item.numSyllables}
-                          {songLang === "tl" ? "p" : "s"}
-                        </span>
-                      ) : null}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="tool-box">
-              <h3>
-                <Sparkles size={15} />{" "}
-                {songLang === "tl" ? "Salitang May Emosyon" : "Mood Word Bank"}
-              </h3>
-              {Object.entries(moodPacks).map(([mood, words]) => (
-                <div key={mood} style={{ marginBottom: "8px" }}>
-                  <div
-                    className="song-item-meta"
-                    style={{ marginBottom: "4px", fontWeight: 600 }}
+                <div className="rhyme-tabs">
+                  <button
+                    type="button"
+                    className={`rhyme-tab ${
+                      rhymeMode === "perfect" ? "active" : ""
+                    }`}
+                    onClick={() => setRhymeMode("perfect")}
                   >
-                    {mood}
+                    {songLang === "tl" ? "Tugma" : "Perfect"}
+                  </button>
+                  <button
+                    type="button"
+                    className={`rhyme-tab ${
+                      rhymeMode === "near" ? "active" : ""
+                    }`}
+                    onClick={() => setRhymeMode("near")}
+                  >
+                    {songLang === "tl" ? "Patinig" : "Near"}
+                  </button>
+                  <button
+                    type="button"
+                    className={`rhyme-tab ${
+                      rhymeMode === "meaning" ? "active" : ""
+                    }`}
+                    onClick={() => setRhymeMode("meaning")}
+                  >
+                    {songLang === "tl" ? "Kasingkahulugan" : "Synonym"}
+                  </button>
+                </div>
+
+                {rhymeLoading ? (
+                  <div className="rhyme-status">Searching...</div>
+                ) : rhymes.length === 0 ? (
+                  <div className="rhyme-status">
+                    No matches for &ldquo;{rhymeQuery}&rdquo;. Try another word
+                    or tab.
                   </div>
-                  <div className="mood-pills">
-                    {words.map((w) => (
+                ) : (
+                  <div className="rhyme-chips">
+                    {rhymes.map((item) => (
                       <button
-                        key={w}
+                        key={item.word}
                         type="button"
-                        className="mood-pill"
-                        onClick={() => {
-                          setRhymeQuery(w);
-                          appendToActiveSection(w);
-                        }}
+                        className="rhyme-chip"
+                        onClick={() => appendToActiveSection(item.word)}
+                        title="Click to insert into active section"
                       >
-                        {w}
+                        {item.word}
+                        {item.numSyllables ? (
+                          <span className="rhyme-syl">
+                            {item.numSyllables}
+                            {songLang === "tl" ? "p" : "s"}
+                          </span>
+                        ) : null}
                       </button>
                     ))}
                   </div>
-                </div>
-              ))}
-            </div>
+                )}
+              </div>
+            )}
 
-            <div className="tool-box">
-              <h3>
-                <BookmarkPlus size={15} />{" "}
-                {songLang === "tl" ? "Baul ng Linya (Scraps)" : "Line Parking Lot"}
-              </h3>
-              <form className="scrap-input-row" onSubmit={handleSaveScrap}>
-                <input
-                  className="rhyme-input"
-                  value={newScrapText}
-                  onChange={(e) => setNewScrapText(e.target.value)}
-                  placeholder={
-                    songLang === "tl"
-                      ? "Itabi muna ang magandang linya..."
-                      : "Save a stray line or hook..."
-                  }
-                />
-                <button type="submit" className="btn-primary">
-                  Save
-                </button>
-              </form>
-
-              <div className="scrap-list">
-                {scrapLines.map((line, idx) => (
-                  <div key={`${line}-${idx}`} className="scrap-item">
-                    <span>{line}</span>
-                    <div className="scrap-item-actions">
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        style={{ color: "#60a5fa" }}
-                        onClick={() => appendToActiveSection(`${line}\n`)}
-                        title="Insert into active section"
-                      >
-                        <CornerDownLeft size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        onClick={() => removeScrap(idx)}
-                        title="Delete scrap"
-                      >
-                        <Trash2 size={14} />
-                      </button>
+            {activeStep1Feature === "mood" && (
+              <div className="tool-box">
+                <h3>
+                  <Sparkles size={15} />{" "}
+                  {songLang === "tl"
+                    ? "Salitang May Emosyon"
+                    : "Mood Word Bank"}
+                </h3>
+                {Object.entries(moodPacks).map(([mood, words]) => (
+                  <div key={mood} style={{ marginBottom: "8px" }}>
+                    <div
+                      className="song-item-meta"
+                      style={{ marginBottom: "4px", fontWeight: 600 }}
+                    >
+                      {mood}
+                    </div>
+                    <div className="mood-pills">
+                      {words.map((w) => (
+                        <button
+                          key={w}
+                          type="button"
+                          className="mood-pill"
+                          onClick={() => {
+                            setRhymeQuery(w);
+                            appendToActiveSection(w);
+                          }}
+                        >
+                          {w}
+                        </button>
+                      ))}
                     </div>
                   </div>
                 ))}
               </div>
-            </div>
+            )}
+
+            {activeStep1Feature === "scraps" && (
+              <div className="tool-box">
+                <h3>
+                  <BookmarkPlus size={15} />{" "}
+                  {songLang === "tl"
+                    ? "Baul ng Linya (Scraps)"
+                    : "Line Parking Lot"}
+                </h3>
+                <form className="scrap-input-row" onSubmit={handleSaveScrap}>
+                  <input
+                    className="rhyme-input"
+                    value={newScrapText}
+                    onChange={(e) => setNewScrapText(e.target.value)}
+                    placeholder={
+                      songLang === "tl"
+                        ? "Itabi muna ang magandang linya..."
+                        : "Save a stray line or hook..."
+                    }
+                  />
+                  <button type="submit" className="btn-primary">
+                    Save
+                  </button>
+                </form>
+
+                <div className="scrap-list">
+                  {scrapLines.map((line, idx) => (
+                    <div key={`${line}-${idx}`} className="scrap-item">
+                      <span>{line}</span>
+                      <div className="scrap-item-actions">
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ color: "#60a5fa" }}
+                          onClick={() => appendToActiveSection(`${line}\n`)}
+                          title="Insert into active section"
+                        >
+                          <CornerDownLeft size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => removeScrap(idx)}
+                          title="Delete scrap"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </aside>
         </div>
       )}
@@ -1720,110 +1819,124 @@ export default function App() {
             </div>
 
             {renderLyricEditor(
-              "Edit your lyrics and tap chords or progressions on the right to insert [Chords]..."
+              "Edit your lyrics and select a feature on the right to insert [Chords]..."
             )}
           </main>
 
           <aside className="tools-panel">
-            <div className="tool-box">
-              <h3>
-                <ListMusic size={15} /> Progression Idea ({activeSong.musicalKey})
-              </h3>
-              <div className="prog-controls">
-                <select
-                  className="prog-select"
-                  value={selectedGenre}
-                  onChange={handleGenreChange}
-                >
-                  {genreNames.map((g) => (
-                    <option key={g} value={g}>
-                      {g}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  className="btn-shuffle-prog"
-                  onClick={shuffleProgression}
-                >
-                  <Shuffle size={14} /> Next
-                </button>
-              </div>
-              <div className="song-item-meta" style={{ marginBottom: "8px" }}>
-                {activeTemplate.name}
-              </div>
-              <div className="strum-box">
-                <strong>Strum / Feel:</strong> {activeTemplate.strum}
-              </div>
-              <div className="prog-preview">
-                {generatedChords.map((chord, idx) => {
-                  const displayChord =
-                    capoFret > 0
-                      ? transposeChordName(chord, -capoFret)
-                      : chord;
-                  return (
-                    <button
-                      key={`${chord}-${idx}`}
-                      type="button"
-                      className="prog-chord-pill"
-                      style={{ cursor: "pointer", border: "none" }}
-                      onClick={() => insertChord(chord)}
-                      title={
-                        capoFret > 0
-                          ? `Insert [${displayChord}] at cursor (sounds ${chord})`
-                          : `Insert [${displayChord}] at cursor`
-                      }
-                    >
-                      {displayChord}
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="prog-actions">
-                <button
-                  type="button"
-                  className="btn-insert-prog"
-                  onClick={insertGeneratedProgression}
-                >
-                  Insert Progression
-                </button>
-              </div>
-            </div>
+            {renderFeaturesSelector(
+              step2Features,
+              activeStep2Feature,
+              setActiveStep2Feature
+            )}
 
-            <div className="tool-box">
-              <h3>
-                <Guitar size={16} />{" "}
-                {capoFret > 0
-                  ? `Capo ${capoFret} Shapes (${activeSong.musicalKey})`
-                  : `Chords in ${activeSong.musicalKey}`}
-              </h3>
-              <div className="chord-grid">
-                {currentChords.map(({ chord, degree }) => {
-                  const shapeChord =
-                    capoFret > 0
-                      ? transposeChordName(chord, -capoFret)
-                      : chord;
-                  return (
-                    <button
-                      key={chord}
-                      type="button"
-                      className="chord-btn"
-                      onClick={() => insertChord(chord)}
-                      title={
-                        capoFret > 0
-                          ? `Shape ${shapeChord} • Sounds ${chord}`
-                          : `${chord} (${degree})`
-                      }
-                    >
-                      {shapeChord}
-                      <span className="chord-degree">
-                        {capoFret > 0 ? `${degree}→${chord}` : degree}
-                      </span>
-                    </button>
-                  );
-                })}
+            {activeStep2Feature === "progression" && (
+              <div className="tool-box">
+                <h3>
+                  <ListMusic size={15} /> Progression Idea (
+                  {activeSong.musicalKey})
+                </h3>
+                <div className="prog-controls">
+                  <select
+                    className="prog-select"
+                    value={selectedGenre}
+                    onChange={handleGenreChange}
+                  >
+                    {genreNames.map((g) => (
+                      <option key={g} value={g}>
+                        {g}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn-shuffle-prog"
+                    onClick={shuffleProgression}
+                  >
+                    <Shuffle size={14} /> Next
+                  </button>
+                </div>
+                <div className="song-item-meta" style={{ marginBottom: "8px" }}>
+                  {activeTemplate.name}
+                </div>
+                <div className="strum-box">
+                  <strong>Strum / Feel:</strong> {activeTemplate.strum}
+                </div>
+                <div className="prog-preview">
+                  {generatedChords.map((chord, idx) => {
+                    const displayChord =
+                      capoFret > 0
+                        ? transposeChordName(chord, -capoFret)
+                        : chord;
+                    return (
+                      <button
+                        key={`${chord}-${idx}`}
+                        type="button"
+                        className="prog-chord-pill"
+                        style={{ cursor: "pointer", border: "none" }}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => insertChord(chord)}
+                        title={
+                          capoFret > 0
+                            ? `Insert [${displayChord}] at cursor (sounds ${chord})`
+                            : `Insert [${displayChord}] at cursor`
+                        }
+                      >
+                        {displayChord}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="prog-actions">
+                  <button
+                    type="button"
+                    className="btn-insert-prog"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={insertGeneratedProgression}
+                  >
+                    Insert Progression
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
+
+            {activeStep2Feature === "chords" && (
+              <div className="tool-box">
+                <h3>
+                  <Guitar size={16} />{" "}
+                  {capoFret > 0
+                    ? `Capo ${capoFret} Shapes (${activeSong.musicalKey})`
+                    : `Chords in ${activeSong.musicalKey}`}
+                </h3>
+                <div className="chord-grid">
+                  {currentChords.map(({ chord, degree }) => {
+                    const shapeChord =
+                      capoFret > 0
+                        ? transposeChordName(chord, -capoFret)
+                        : chord;
+                    return (
+                      <button
+                        key={chord}
+                        type="button"
+                        className="chord-btn"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => insertChord(chord)}
+                        title={
+                          capoFret > 0
+                            ? `Shape ${shapeChord} • Sounds ${chord}`
+                            : `${chord} (${degree})`
+                        }
+                      >
+                        {shapeChord}
+                        <span className="chord-degree">
+                          {capoFret > 0 ? `${degree}→${chord}` : degree}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </aside>
         </div>
       )}
@@ -1934,70 +2047,80 @@ export default function App() {
           </main>
 
           <aside className="tools-panel">
-            <div className="tool-box">
-              <h3>
-                <Mic size={16} /> Record Song Take
-              </h3>
-              <button
-                type="button"
-                className={`record-btn ${isRecording ? "recording" : ""}`}
-                onClick={toggleRecording}
-              >
-                {isRecording ? (
-                  <>
-                    <Square size={16} /> Stop Recording
-                  </>
-                ) : (
-                  <>
-                    <Mic size={16} /> Start Recording
-                  </>
-                )}
-              </button>
+            {renderFeaturesSelector(
+              step3Features,
+              activeStep3Feature,
+              setActiveStep3Feature
+            )}
 
-              {currentTakes.map((take) => (
-                <div key={take.id} className="take-item">
-                  <div className="take-header">
-                    <span>{take.name}</span>
-                    <div className="take-actions">
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        onClick={() => handleDeleteTake(take.id)}
-                        title="Delete take"
-                      >
-                        <Trash2 size={14} />
-                      </button>
+            {activeStep3Feature === "recorder" && (
+              <div className="tool-box">
+                <h3>
+                  <Mic size={16} /> Record Song Take
+                </h3>
+                <button
+                  type="button"
+                  className={`record-btn ${isRecording ? "recording" : ""}`}
+                  onClick={toggleRecording}
+                >
+                  {isRecording ? (
+                    <>
+                      <Square size={16} /> Stop Recording
+                    </>
+                  ) : (
+                    <>
+                      <Mic size={16} /> Start Recording
+                    </>
+                  )}
+                </button>
+
+                {currentTakes.map((take) => (
+                  <div key={take.id} className="take-item">
+                    <div className="take-header">
+                      <span>{take.name}</span>
+                      <div className="take-actions">
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => handleDeleteTake(take.id)}
+                          title="Delete take"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
                     </div>
+                    <audio controls src={take.url} />
                   </div>
-                  <audio controls src={take.url} />
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
 
-            <div className="tool-box">
-              <h3>
-                <ListMusic size={15} /> Progression ({activeSong.musicalKey})
-              </h3>
-              <div className="prog-preview">
-                {generatedChords.map((chord, idx) => (
-                  <span key={`${chord}-${idx}`} className="prog-chord-pill">
-                    {chord}
-                  </span>
-                ))}
+            {activeStep3Feature === "reference" && (
+              <div className="tool-box">
+                <h3>
+                  <ListMusic size={15} /> Progression ({activeSong.musicalKey})
+                </h3>
+                <div className="prog-preview">
+                  {generatedChords.map((chord, idx) => (
+                    <span key={`${chord}-${idx}`} className="prog-chord-pill">
+                      {chord}
+                    </span>
+                  ))}
+                </div>
+                <div className="chord-grid">
+                  {currentChords.map(({ chord, degree }) => (
+                    <div
+                      key={chord}
+                      className="chord-btn"
+                      style={{ cursor: "default" }}
+                    >
+                      {chord}
+                      <span className="chord-degree">{degree}</span>
+                    </div>
+                  ))}
+                </div>
               </div>
-              <div className="chord-grid">
-                {currentChords.map(({ chord, degree }) => (
-                  <div
-                    key={chord}
-                    className="chord-btn"
-                    style={{ cursor: "default" }}
-                  >
-                    {chord}
-                    <span className="chord-degree">{degree}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
+            )}
           </aside>
         </div>
       )}
