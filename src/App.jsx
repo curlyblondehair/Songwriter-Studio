@@ -30,9 +30,12 @@ import {
   Check,
   SlidersHorizontal,
   X,
+  Disc3,
+  Save,
 } from "lucide-react";
 import AiLyricBot from "./AiLyricBot";
 import { loadTakesForSong, saveTakeToDb, deleteTakeFromDb } from "./audioDb";
+import { downloadTakeAsMp3 } from "./mp3Export";
 
 const KEY_CHORDS = {
   "C Major": [
@@ -222,6 +225,19 @@ function splitLineChordsAndLyrics(line) {
 
 function stripChordBrackets(line) {
   return line.replace(/\[[^\]]+\]\s*/g, "").trim();
+}
+
+function createReverbImpulse(ctx, duration = 1.6, decay = 2.4) {
+  const length = Math.max(1, Math.floor(ctx.sampleRate * duration));
+  const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
+  for (let ch = 0; ch < 2; ch += 1) {
+    const data = impulse.getChannelData(ch);
+    for (let i = 0; i < length; i += 1) {
+      const env = Math.pow(1 - i / length, decay);
+      data[i] = (Math.random() * 2 - 1) * env;
+    }
+  }
+  return impulse;
 }
 
 const TAGALOG_WORDS = [
@@ -478,10 +494,11 @@ const DEFAULT_SONG = {
 export default function App() {
   const [view, setView] = useState("dashboard");
 
-  // One-at-a-time active feature per step (null = clean editor/prompter view)
+  // One-at-a-time active feature per step (null = clean editor/prompter/mixer view)
   const [activeStep1Feature, setActiveStep1Feature] = useState("rhyme");
   const [activeStep2Feature, setActiveStep2Feature] = useState("progression");
   const [activeStep3Feature, setActiveStep3Feature] = useState("recorder");
+  const [activeProduceFeature, setActiveProduceFeature] = useState("mixer");
   const [featuresMenuOpen, setFeaturesMenuOpen] = useState(true);
 
   const [songs, setSongs] = useState(() => {
@@ -522,17 +539,41 @@ export default function App() {
   const [progressionIndex, setProgressionIndex] = useState(0);
   const [capoFret, setCapoFret] = useState(0);
 
-  // Step 3 Auto-scroll, Stacked Chords & IndexedDB Recording state
+  // Step 3 Auto-scroll, Stacked Chords, Overdub & IndexedDB Recording state
   const [autoScrollOn, setAutoScrollOn] = useState(false);
   const [scrollSpeed, setScrollSpeed] = useState(2);
   const [stackChordsAbove, setStackChordsAbove] = useState(true);
   const prompterRef = useRef(null);
+
+  const [recordRole, setRecordRole] = useState("instrument"); // "instrument" | "vocal"
+  const [backingTakeId, setBackingTakeId] = useState(null);
+  const [micNoiseClean, setMicNoiseClean] = useState(true);
+  const backingAudioRef = useRef(null);
 
   const [takesBySong, setTakesBySong] = useState({});
   const [selectedTakeId, setSelectedTakeId] = useState(null);
   const [isRecording, setIsRecording] = useState(false);
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
+
+  // MP3 export loading state per take ID
+  const [exportingTakeId, setExportingTakeId] = useState(null);
+
+  // Produce your Music mixer & bounce state
+  const [voiceVolume, setVoiceVolume] = useState(110); // % (0 - 150)
+  const [instrumentVolume, setInstrumentVolume] = useState(100); // % (0 - 150)
+  const [mixerTone, setMixerTone] = useState(0); // dB shelf (-10 to +10)
+  const [mixerReverb, setMixerReverb] = useState(25); // % reverb wet (0 - 80)
+  const [mixerEcho, setMixerEcho] = useState(15); // % echo wet (0 - 80)
+  const [noiseCutFreq, setNoiseCutFreq] = useState(90); // Hz high-pass (20 - 250)
+  const [selectedBackingId, setSelectedBackingId] = useState("");
+  const [isBouncingMix, setIsBouncingMix] = useState(false);
+  const [mixSavedNotice, setMixSavedNotice] = useState(false);
+
+  const bounceRecorderRef = useRef(null);
+  const produceVocalAudioRef = useRef(null);
+  const produceBackingAudioRef = useRef(null);
+  const mixerGraphRef = useRef(null);
 
   // Step 4 Compilation view & playback state
   const [step4Format, setStep4Format] = useState("stacked");
@@ -547,6 +588,20 @@ export default function App() {
 
   const activeSong = songs.find((s) => s.id === activeSongId) || songs[0];
   const songLang = activeSong.language || "tl";
+  const currentTakes = takesBySong[activeSong.id] || [];
+  const activeTake =
+    currentTakes.find((t) => t.id === selectedTakeId) || currentTakes[0] || null;
+
+  const instrumentTakes = currentTakes.filter(
+    (t) => t.role === "instrument" || t.id !== activeTake?.id
+  );
+
+  const effectiveBackingTake =
+    currentTakes.find((t) => t.id === selectedBackingId) ||
+    (activeTake?.backingTakeId
+      ? currentTakes.find((t) => t.id === activeTake.backingTakeId)
+      : null) ||
+    null;
 
   useEffect(() => {
     localStorage.setItem("songwriter_studio_songs", JSON.stringify(songs));
@@ -571,13 +626,19 @@ export default function App() {
         const formatted = records.map((rec) => ({
           id: rec.id,
           name: rec.name,
-          url: URL.createObjectURL(rec.blob),
+          role: rec.role || "instrument",
+          backingTakeId: rec.backingTakeId || null,
+          blob: rec.blob,
+          url: rec.blob ? URL.createObjectURL(rec.blob) : "",
         }));
         setTakesBySong((prev) => ({
           ...prev,
           [activeSong.id]: formatted,
         }));
         setSelectedTakeId(formatted[0]?.id || null);
+
+        const firstInst = formatted.find((t) => t.role === "instrument");
+        setBackingTakeId(firstInst?.id || formatted[0]?.id || null);
       })
       .catch(() => {
         // Ignore IndexedDB error if unsupported
@@ -587,6 +648,15 @@ export default function App() {
       active = false;
     };
   }, [activeSong.id]);
+
+  // Sync linked backing track when activeTake changes in Produce view
+  useEffect(() => {
+    if (activeTake?.backingTakeId) {
+      setSelectedBackingId(activeTake.backingTakeId);
+    } else if (activeTake?.role === "instrument") {
+      setSelectedBackingId("");
+    }
+  }, [activeTake?.id, activeTake?.backingTakeId, activeTake?.role]);
 
   useEffect(() => {
     const currentSong = songs.find((s) => s.id === activeSongId) || songs[0];
@@ -653,7 +723,194 @@ export default function App() {
     if (compilationAudioRef.current) {
       compilationAudioRef.current.pause();
     }
-  }, [view, activeSongId]);
+    if (produceVocalAudioRef.current) {
+      produceVocalAudioRef.current.pause();
+    }
+    if (produceBackingAudioRef.current) {
+      produceBackingAudioRef.current.pause();
+    }
+    if (backingAudioRef.current && !isRecording) {
+      backingAudioRef.current.pause();
+    }
+  }, [view, activeSongId, isRecording]);
+
+  // Build Web Audio graph for Produce your Music (Voice + Instrument + Noise Cut + EQ + Reverb + Echo)
+  useEffect(() => {
+    if (view !== "produce") return;
+    const vocalEl = produceVocalAudioRef.current;
+    if (!vocalEl) return;
+
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      let graph = mixerGraphRef.current;
+
+      if (!graph) {
+        const ctx = new AudioCtx();
+        const highPass = ctx.createBiquadFilter();
+        highPass.type = "highpass";
+        highPass.frequency.value = 90;
+
+        const lowShelf = ctx.createBiquadFilter();
+        lowShelf.type = "lowshelf";
+        lowShelf.frequency.value = 220;
+
+        const highShelf = ctx.createBiquadFilter();
+        highShelf.type = "highshelf";
+        highShelf.frequency.value = 3200;
+
+        const convolver = ctx.createConvolver();
+        convolver.buffer = createReverbImpulse(ctx, 1.6, 2.4);
+
+        const reverbGain = ctx.createGain();
+        reverbGain.gain.value = 0.25;
+
+        const delay = ctx.createDelay(1.0);
+        delay.delayTime.value = 0.22;
+
+        const feedback = ctx.createGain();
+        feedback.gain.value = 0.3;
+
+        const echoGain = ctx.createGain();
+        echoGain.gain.value = 0.15;
+
+        const masterGain = ctx.createGain();
+        masterGain.gain.value = 1;
+
+        const bounceDest = ctx.createMediaStreamDestination();
+
+        // Shared bus: Noise Cut -> EQ -> Master + Reverb + Echo
+        highPass.connect(lowShelf);
+        lowShelf.connect(highShelf);
+        highShelf.connect(masterGain);
+
+        highShelf.connect(convolver);
+        convolver.connect(reverbGain);
+        reverbGain.connect(masterGain);
+
+        highShelf.connect(delay);
+        delay.connect(feedback);
+        feedback.connect(delay);
+        delay.connect(echoGain);
+        echoGain.connect(masterGain);
+
+        masterGain.connect(ctx.destination);
+        masterGain.connect(bounceDest);
+
+        graph = {
+          ctx,
+          highPass,
+          lowShelf,
+          highShelf,
+          reverbGain,
+          echoGain,
+          masterGain,
+          bounceStream: bounceDest.stream,
+          vocalEl: null,
+          vocalSource: null,
+          vocalGain: null,
+          backingEl: null,
+          backingSource: null,
+          backingGain: null,
+        };
+        mixerGraphRef.current = graph;
+      }
+
+      if (graph.vocalEl !== vocalEl) {
+        if (graph.vocalSource) {
+          try {
+            graph.vocalSource.disconnect();
+          } catch {
+            // Ignore disconnect errors
+          }
+        }
+        const vocalSource = graph.ctx.createMediaElementSource(vocalEl);
+        const vocalGain = graph.ctx.createGain();
+        vocalSource.connect(vocalGain);
+        vocalGain.connect(graph.highPass);
+        graph.vocalEl = vocalEl;
+        graph.vocalSource = vocalSource;
+        graph.vocalGain = vocalGain;
+      }
+
+      const backingEl = produceBackingAudioRef.current;
+      if (backingEl && graph.backingEl !== backingEl) {
+        if (graph.backingSource) {
+          try {
+            graph.backingSource.disconnect();
+          } catch {
+            // Ignore disconnect errors
+          }
+        }
+        const backingSource = graph.ctx.createMediaElementSource(backingEl);
+        const backingGain = graph.ctx.createGain();
+        backingSource.connect(backingGain);
+        backingGain.connect(graph.highPass);
+        graph.backingEl = backingEl;
+        graph.backingSource = backingSource;
+        graph.backingGain = backingGain;
+      }
+    } catch {
+      // Fallback if Web Audio is blocked
+    }
+  }, [view, activeTake?.id, effectiveBackingTake?.id]);
+
+  // Apply mixer parameters in real time
+  useEffect(() => {
+    const graph = mixerGraphRef.current;
+    if (!graph) return;
+
+    const {
+      ctx,
+      highPass,
+      lowShelf,
+      highShelf,
+      reverbGain,
+      echoGain,
+      vocalGain,
+      backingGain,
+    } = graph;
+    const now = ctx.currentTime;
+
+    if (vocalGain) {
+      vocalGain.gain.setTargetAtTime(
+        Math.max(0, Number(voiceVolume) / 100),
+        now,
+        0.02
+      );
+    }
+    if (backingGain) {
+      backingGain.gain.setTargetAtTime(
+        Math.max(0, Number(instrumentVolume) / 100),
+        now,
+        0.02
+      );
+    }
+
+    highPass.frequency.setTargetAtTime(
+      Math.max(20, Number(noiseCutFreq)),
+      now,
+      0.02
+    );
+    lowShelf.gain.setTargetAtTime(Number(mixerTone) * 0.65, now, 0.02);
+    highShelf.gain.setTargetAtTime(Number(mixerTone) * 0.45, now, 0.02);
+    reverbGain.gain.setTargetAtTime(
+      Math.max(0, Math.min(0.85, Number(mixerReverb) / 100)),
+      now,
+      0.02
+    );
+    echoGain.gain.setTargetAtTime(
+      Math.max(0, Math.min(0.85, Number(mixerEcho) / 100)),
+      now,
+      0.02
+    );
+  }, [
+    voiceVolume,
+    instrumentVolume,
+    mixerTone,
+    mixerReverb,
+    mixerEcho,
+    noiseCutFreq,
+  ]);
 
   useEffect(() => {
     const word = rhymeQuery.trim().toLowerCase();
@@ -806,6 +1063,28 @@ export default function App() {
     }
   };
 
+  const handleDownloadMp3 = async (take) => {
+    if (!take || exportingTakeId) return;
+    try {
+      setExportingTakeId(take.id);
+      let sourceBlob = take.blob;
+      if (!sourceBlob && take.url) {
+        const res = await fetch(take.url);
+        sourceBlob = await res.blob();
+      }
+      if (!sourceBlob) {
+        alert("Audio data is not available for export.");
+        return;
+      }
+      const baseTitle = `${activeSong.title || "track"}-${take.name || "take"}`;
+      await downloadTakeAsMp3(sourceBlob, baseTitle);
+    } catch {
+      alert("Could not export MP3 on this device.");
+    } finally {
+      setExportingTakeId(null);
+    }
+  };
+
   const deleteSong = (id, e) => {
     e.stopPropagation();
     if (songs.length === 1) return;
@@ -935,15 +1214,34 @@ export default function App() {
     appendToActiveSection(`${formatted}\n`);
   };
 
+  const stopBackingPlayback = () => {
+    if (backingAudioRef.current) {
+      backingAudioRef.current.pause();
+      backingAudioRef.current.currentTime = 0;
+    }
+  };
+
   const toggleRecording = async () => {
     if (isRecording) {
       mediaRecorderRef.current?.stop();
+      stopBackingPlayback();
       setIsRecording(false);
       return;
     }
 
+    const selectedBacking =
+      recordRole === "vocal"
+        ? currentTakes.find((t) => t.id === backingTakeId) || currentTakes[0]
+        : null;
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          noiseSuppression: micNoiseClean,
+          echoCancellation: micNoiseClean,
+          autoGainControl: micNoiseClean,
+        },
+      });
       const recorder = new MediaRecorder(stream);
       audioChunksRef.current = [];
 
@@ -952,11 +1250,17 @@ export default function App() {
       };
 
       recorder.onstop = async () => {
+        stopBackingPlayback();
         const mimeType = recorder.mimeType || "audio/webm";
         const blob = new Blob(audioChunksRef.current, { type: mimeType });
         const takeId = `take-${Date.now()}`;
         const takeNumber = (takesBySong[activeSong.id]?.length || 0) + 1;
-        const takeName = `Take #${takeNumber}`;
+        const takeName =
+          recordRole === "vocal"
+            ? `Vocal Take #${takeNumber}${
+                selectedBacking ? ` (over ${selectedBacking.name})` : ""
+              }`
+            : `Instrument Take #${takeNumber}`;
         const url = URL.createObjectURL(blob);
 
         try {
@@ -964,6 +1268,8 @@ export default function App() {
             id: takeId,
             songId: activeSong.id,
             name: takeName,
+            role: recordRole,
+            backingTakeId: selectedBacking?.id || null,
             blob,
             mimeType,
           });
@@ -974,11 +1280,21 @@ export default function App() {
         setTakesBySong((prev) => ({
           ...prev,
           [activeSong.id]: [
-            { id: takeId, name: takeName, url },
+            {
+              id: takeId,
+              name: takeName,
+              role: recordRole,
+              backingTakeId: selectedBacking?.id || null,
+              blob,
+              url,
+            },
             ...(prev[activeSong.id] || []),
           ],
         }));
         setSelectedTakeId(takeId);
+        if (recordRole === "instrument") {
+          setBackingTakeId(takeId);
+        }
 
         stream.getTracks().forEach((track) => track.stop());
       };
@@ -986,6 +1302,12 @@ export default function App() {
       mediaRecorderRef.current = recorder;
       recorder.start();
       setIsRecording(true);
+
+      if (recordRole === "vocal" && selectedBacking && backingAudioRef.current) {
+        backingAudioRef.current.src = selectedBacking.url;
+        backingAudioRef.current.currentTime = 0;
+        backingAudioRef.current.play().catch(() => {});
+      }
     } catch {
       alert("Microphone access denied or unavailable in your browser.");
     }
@@ -1002,6 +1324,9 @@ export default function App() {
       if (selectedTakeId === takeId) {
         setSelectedTakeId(updated[0]?.id || null);
       }
+      if (backingTakeId === takeId) {
+        setBackingTakeId(updated[0]?.id || null);
+      }
       return {
         ...prev,
         [activeSong.id]: updated,
@@ -1009,9 +1334,149 @@ export default function App() {
     });
   };
 
-  const currentTakes = takesBySong[activeSong.id] || [];
-  const activeTake =
-    currentTakes.find((t) => t.id === selectedTakeId) || currentTakes[0] || null;
+  const resetMixerSettings = () => {
+    setVoiceVolume(110);
+    setInstrumentVolume(100);
+    setMixerTone(0);
+    setMixerReverb(25);
+    setMixerEcho(15);
+    setNoiseCutFreq(90);
+  };
+
+  const handlePlayCombinedMix = async () => {
+    const vocalEl = produceVocalAudioRef.current;
+    const backingEl = produceBackingAudioRef.current;
+    const graph = mixerGraphRef.current;
+    if (!vocalEl) return;
+
+    if (graph?.ctx?.state === "suspended") {
+      await graph.ctx.resume().catch(() => {});
+    }
+
+    if (!vocalEl.paused) {
+      vocalEl.pause();
+      if (backingEl && !backingEl.paused) backingEl.pause();
+      return;
+    }
+
+    vocalEl.currentTime = 0;
+    if (backingEl && effectiveBackingTake) {
+      backingEl.currentTime = 0;
+      backingEl.play().catch(() => {});
+    }
+    vocalEl.play().catch(() => {});
+  };
+
+  const stopBounceEarly = () => {
+    const vocalEl = produceVocalAudioRef.current;
+    const backingEl = produceBackingAudioRef.current;
+    if (vocalEl && !vocalEl.paused) vocalEl.pause();
+    if (backingEl && !backingEl.paused) backingEl.pause();
+    if (bounceRecorderRef.current && bounceRecorderRef.current.state !== "inactive") {
+      bounceRecorderRef.current.stop();
+    }
+  };
+
+  const handleSaveMixedTake = async () => {
+    const vocalEl = produceVocalAudioRef.current;
+    const backingEl = produceBackingAudioRef.current;
+    const graph = mixerGraphRef.current;
+    if (!vocalEl || !graph?.bounceStream || isBouncingMix) return;
+
+    try {
+      setIsBouncingMix(true);
+      if (graph.ctx.state === "suspended") {
+        await graph.ctx.resume();
+      }
+
+      const chunks = [];
+      const recorder = new MediaRecorder(graph.bounceStream);
+      bounceRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) chunks.push(e.data);
+      };
+
+      const donePromise = new Promise((resolve) => {
+        recorder.onstop = resolve;
+      });
+
+      vocalEl.currentTime = 0;
+      if (backingEl && effectiveBackingTake) {
+        backingEl.currentTime = 0;
+      }
+
+      recorder.start();
+      if (backingEl && effectiveBackingTake) {
+        await backingEl.play().catch(() => {});
+      }
+      await vocalEl.play();
+
+      await new Promise((resolve) => {
+        const onEnded = () => {
+          vocalEl.removeEventListener("ended", onEnded);
+          if (backingEl && !backingEl.paused) {
+            backingEl.pause();
+          }
+          resolve();
+        };
+        vocalEl.addEventListener("ended", onEnded);
+        recorder.addEventListener("stop", onEnded, { once: true });
+      });
+
+      if (recorder.state !== "inactive") {
+        recorder.stop();
+      }
+      await donePromise;
+      bounceRecorderRef.current = null;
+
+      const mimeType = recorder.mimeType || "audio/webm";
+      const blob = new Blob(chunks, { type: mimeType });
+      if (blob.size === 0) return;
+
+      const takeId = `take-mix-${Date.now()}`;
+      const baseLabel = activeTake?.name || "Take";
+      const takeName = `${baseLabel} (Mixed)`;
+      const url = URL.createObjectURL(blob);
+
+      try {
+        await saveTakeToDb({
+          id: takeId,
+          songId: activeSong.id,
+          name: takeName,
+          role: "instrument",
+          backingTakeId: null,
+          blob,
+          mimeType,
+        });
+      } catch {
+        // Keep in current session even if DB write fails
+      }
+
+      setTakesBySong((prev) => ({
+        ...prev,
+        [activeSong.id]: [
+          {
+            id: takeId,
+            name: takeName,
+            role: "instrument",
+            backingTakeId: null,
+            blob,
+            url,
+          },
+          ...(prev[activeSong.id] || []),
+        ],
+      }));
+      setSelectedTakeId(takeId);
+      setMixSavedNotice(true);
+      setTimeout(() => setMixSavedNotice(false), 2200);
+    } catch {
+      alert("Could not save mixed take on this device.");
+    } finally {
+      bounceRecorderRef.current = null;
+      setIsBouncingMix(false);
+    }
+  };
 
   const toggleCompilationPlayPause = () => {
     if (activeTake && compilationAudioRef.current) {
@@ -1058,26 +1523,50 @@ export default function App() {
     activeSong.sections[0];
 
   const step1Features = [
-    { id: "rhyme", label: songLang === "tl" ? "Tugma at Kasingkahulugan" : "Rhyme & Synonym Finder" },
-    { id: "ai", label: songLang === "tl" ? "AI Lyric Helper" : "AI Lyric Assistant" },
-    { id: "mood", label: songLang === "tl" ? "Salitang May Emosyon" : "Mood Word Bank" },
-    { id: "scraps", label: songLang === "tl" ? "Baul ng Linya (Scraps)" : "Line Parking Lot" },
+    {
+      id: "rhyme",
+      label:
+        songLang === "tl"
+          ? "Tugma at Kasingkahulugan"
+          : "Rhyme & Synonym Finder",
+    },
+    {
+      id: "ai",
+      label: songLang === "tl" ? "AI Lyric Helper" : "AI Lyric Assistant",
+    },
+    {
+      id: "mood",
+      label: songLang === "tl" ? "Salitang May Emosyon" : "Mood Word Bank",
+    },
+    {
+      id: "scraps",
+      label: songLang === "tl" ? "Baul ng Linya (Scraps)" : "Line Parking Lot",
+    },
   ];
 
   const step2Features = [
     { id: "progression", label: "Progression Idea" },
-    { id: "chords", label: capoFret > 0 ? `Capo ${capoFret} Chord Shapes` : "Chord Grid" },
+    {
+      id: "chords",
+      label:
+        capoFret > 0 ? `Capo ${capoFret} Chord Shapes` : "Chord Grid",
+    },
   ];
 
   const step3Features = [
-    { id: "recorder", label: "Record Song Take" },
+    { id: "recorder", label: "Record Instrument / Vocal Overdub" },
+    { id: "reference", label: "Progression & Chord Reference" },
+  ];
+
+  const produceFeatures = [
+    { id: "mixer", label: "Mixer (Voice, Guitar, Reverb & Noise Cut)" },
     { id: "reference", label: "Progression & Chord Reference" },
   ];
 
   const renderFeaturesSelector = (items, activeFeature, setActiveFeature) => (
     <div className="tool-box features-tab-wrap">
       <div className="features-tab-header">
-        <h3 style={{ margin: 0 }}>
+        <h3>
           <SlidersHorizontal size={15} /> Features
         </h3>
         <div style={{ display: "flex", gap: "6px" }}>
@@ -1089,11 +1578,13 @@ export default function App() {
               title="Close active feature"
             >
               <X size={13} /> Hide
-          </button>
+            </button>
           )}
           <button
             type="button"
-            className={`feature-tab-toggle-btn ${featuresMenuOpen ? "is-open" : ""}`}
+            className={`feature-tab-toggle-btn ${
+              featuresMenuOpen ? "is-open" : ""
+            }`}
             onClick={() => setFeaturesMenuOpen((o) => !o)}
           >
             {featuresMenuOpen ? "Close Tab" : "Open Tab"}
@@ -1141,14 +1632,21 @@ export default function App() {
     },
     {
       title: "Strum & Sing",
-      desc: "Saved voice memos, stacked chords + auto-scroll ON/OFF & speed",
+      desc: "Record instrument first or overdub vocals while listening to backing take",
       icon: <Mic size={21} />,
       tone: "green",
       targetView: "step3",
     },
     {
+      title: "Produce your Music",
+      desc: "Adjust voice & instrument volume, reverb, echo, tone EQ & noise cut",
+      icon: <Disc3 size={21} />,
+      tone: "blue",
+      targetView: "produce",
+    },
+    {
       title: "Keep & Share",
-      desc: "Song compilation with display modes, copy sheet & take player",
+      desc: "Song compilation with display modes, copy sheet, MP3 export & take player",
       icon: <Globe size={21} />,
       tone: "blue",
       targetView: "step4",
@@ -1975,6 +2473,13 @@ export default function App() {
                   }`}
                 />
               </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => setView("produce")}
+              >
+                <Disc3 size={15} /> Produce Music
+              </button>
             </div>
 
             <div className="scroll-controls-bar">
@@ -2056,8 +2561,73 @@ export default function App() {
             {activeStep3Feature === "recorder" && (
               <div className="tool-box">
                 <h3>
-                  <Mic size={16} /> Record Song Take
+                  <Mic size={16} /> Record Instrument / Vocal Overdub
                 </h3>
+
+                <div className="rhyme-tabs" style={{ marginBottom: "10px" }}>
+                  <button
+                    type="button"
+                    className={`rhyme-tab ${
+                      recordRole === "instrument" ? "active" : ""
+                    }`}
+                    onClick={() => setRecordRole("instrument")}
+                  >
+                    1. Instrument
+                  </button>
+                  <button
+                    type="button"
+                    className={`rhyme-tab ${
+                      recordRole === "vocal" ? "active" : ""
+                    }`}
+                    onClick={() => setRecordRole("vocal")}
+                  >
+                    2. Vocal Overdub
+                  </button>
+                </div>
+
+                {recordRole === "vocal" && currentTakes.length > 0 && (
+                  <div style={{ marginBottom: "10px" }}>
+                    <div
+                      className="song-item-meta"
+                      style={{ marginBottom: "4px" }}
+                    >
+                      Play backing track while singing (use earphones):
+                    </div>
+                    <select
+                      className="meta-select"
+                      style={{ width: "100%" }}
+                      value={backingTakeId || currentTakes[0]?.id || ""}
+                      onChange={(e) => setBackingTakeId(e.target.value)}
+                    >
+                      {currentTakes.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <label
+                  className="song-item-meta"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "6px",
+                    marginBottom: "10px",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={micNoiseClean}
+                    onChange={(e) => setMicNoiseClean(e.target.checked)}
+                  />
+                  <span>Mic Noise &amp; Echo Suppression (while recording)</span>
+                </label>
+
+                <audio ref={backingAudioRef} style={{ display: "none" }} />
+
                 <button
                   type="button"
                   className={`record-btn ${isRecording ? "recording" : ""}`}
@@ -2067,9 +2637,13 @@ export default function App() {
                     <>
                       <Square size={16} /> Stop Recording
                     </>
+                  ) : recordRole === "vocal" ? (
+                    <>
+                      <Mic size={16} /> Start Vocal Overdub
+                    </>
                   ) : (
                     <>
-                      <Mic size={16} /> Start Recording
+                      <Mic size={16} /> Start Instrument Take
                     </>
                   )}
                 </button>
@@ -2079,6 +2653,17 @@ export default function App() {
                     <div className="take-header">
                       <span>{take.name}</span>
                       <div className="take-actions">
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ padding: "3px 8px", fontSize: "0.75rem" }}
+                          onClick={() => handleDownloadMp3(take)}
+                          disabled={exportingTakeId === take.id}
+                          title="Export take as .mp3"
+                        >
+                          <Download size={12} />
+                          {exportingTakeId === take.id ? "MP3..." : "MP3"}
+                        </button>
                         <button
                           type="button"
                           className="icon-btn"
@@ -2096,6 +2681,358 @@ export default function App() {
             )}
 
             {activeStep3Feature === "reference" && (
+              <div className="tool-box">
+                <h3>
+                  <ListMusic size={15} /> Progression ({activeSong.musicalKey})
+                </h3>
+                <div className="prog-preview">
+                  {generatedChords.map((chord, idx) => (
+                    <span key={`${chord}-${idx}`} className="prog-chord-pill">
+                      {chord}
+                    </span>
+                  ))}
+                </div>
+                <div className="chord-grid">
+                  {currentChords.map(({ chord, degree }) => (
+                    <div
+                      key={chord}
+                      className="chord-btn"
+                      style={{ cursor: "default" }}
+                    >
+                      {chord}
+                      <span className="chord-degree">{degree}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </aside>
+        </div>
+      )}
+
+      {/* PRODUCE YOUR MUSIC */}
+      {view === "produce" && (
+        <div className="app-layout">
+          {renderSongSidebar()}
+
+          <main className="editor-area">
+            <div className="song-header">
+              <div>
+                <h2 className="title-input" style={{ marginBottom: "2px" }}>
+                  Produce your Music
+                </h2>
+                <div className="song-item-meta">
+                  {activeSong.title || "Untitled Track"} • {activeSong.musicalKey} •{" "}
+                  {activeSong.bpm} BPM
+                </div>
+              </div>
+
+              <div className="header-actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setView("step3")}
+                >
+                  Back to Record
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => setView("step4")}
+                >
+                  Next: Keep &amp; Share <ArrowRight size={15} />
+                </button>
+              </div>
+            </div>
+
+            <div className="tool-box" style={{ marginBottom: "14px" }}>
+              <h3>
+                <Disc3 size={16} /> Tracks &amp; Preview
+              </h3>
+
+              {currentTakes.length === 0 ? (
+                <div className="rhyme-status">
+                  No recorded takes yet for this song. Record an instrument or
+                  vocal take in <strong>Strum &amp; Sing</strong> first, or move
+                  on to <strong>Keep &amp; Share</strong>.
+                </div>
+              ) : (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "10px",
+                  }}
+                >
+                  <div className="take-select-row" style={{ marginBottom: 0 }}>
+                    <span className="song-item-meta">Main / Vocal Take:</span>
+                    <select
+                      className="meta-select"
+                      value={activeTake?.id || ""}
+                      onChange={(e) => setSelectedTakeId(e.target.value)}
+                    >
+                      {currentTakes.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="take-select-row" style={{ marginBottom: 0 }}>
+                    <span className="song-item-meta">
+                      Instrument / Backing Track:
+                    </span>
+                    <select
+                      className="meta-select"
+                      value={selectedBackingId}
+                      onChange={(e) => setSelectedBackingId(e.target.value)}
+                    >
+                      <option value="">None (Single Track Only)</option>
+                      {instrumentTakes.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {activeTake && (
+                    <div>
+                      <div
+                        className="song-item-meta"
+                        style={{ marginBottom: "4px" }}
+                      >
+                        Main / Vocal: <strong>{activeTake.name}</strong>
+                      </div>
+                      <audio
+                        ref={produceVocalAudioRef}
+                        controls
+                        src={activeTake.url}
+                        style={{ width: "100%" }}
+                      />
+                    </div>
+                  )}
+
+                  {effectiveBackingTake && (
+                    <div>
+                      <div
+                        className="song-item-meta"
+                        style={{ marginBottom: "4px" }}
+                      >
+                        Instrument / Backing:{" "}
+                        <strong>{effectiveBackingTake.name}</strong>
+                      </div>
+                      <audio
+                        ref={produceBackingAudioRef}
+                        controls
+                        src={effectiveBackingTake.url}
+                        style={{ width: "100%" }}
+                      />
+                    </div>
+                  )}
+
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      gap: "8px",
+                    }}
+                  >
+                    {activeTake && effectiveBackingTake && (
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        onClick={handlePlayCombinedMix}
+                      >
+                        <Play size={14} /> Play Both Tracks Together
+                      </button>
+                    )}
+
+                    {activeTake && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => handleDownloadMp3(activeTake)}
+                        disabled={exportingTakeId === activeTake.id}
+                      >
+                        <Download size={14} />
+                        {exportingTakeId === activeTake.id
+                          ? "Exporting MP3..."
+                          : "Download Selected as .MP3"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="prompter-box">
+              {activeSong.sections.map((sec) => (
+                <div key={sec.id} className="prompter-section">
+                  <div
+                    className="section-badge"
+                    style={{ marginBottom: "6px", display: "inline-block" }}
+                  >
+                    {sec.type}
+                  </div>
+                  {sec.lyrics.split("\n").map((line, i) => {
+                    const { chordLine, lyricLine } = splitLineChordsAndLyrics(line);
+                    return (
+                      <div key={i}>
+                        {chordLine ? (
+                          <div className="chord-above-line">{chordLine}</div>
+                        ) : null}
+                        <div className="lyric-below-line">{lyricLine || " "}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          </main>
+
+          <aside className="tools-panel">
+            {renderFeaturesSelector(
+              produceFeatures,
+              activeProduceFeature,
+              setActiveProduceFeature
+            )}
+
+            {activeProduceFeature === "mixer" && (
+              <div className="tool-box mixer-card">
+                <h3>
+                  <SlidersHorizontal size={15} /> Studio Take Mixer
+                </h3>
+
+                <label className="mixer-slider-group">
+                  <span className="mixer-slider-label">
+                    <span>Voice / Main Volume</span>
+                    <strong>{voiceVolume}%</strong>
+                  </span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="150"
+                    step="1"
+                    value={voiceVolume}
+                    onChange={(e) => setVoiceVolume(Number(e.target.value))}
+                  />
+                </label>
+
+                <label className="mixer-slider-group">
+                  <span className="mixer-slider-label">
+                    <span>Instrument / Backing Volume</span>
+                    <strong>{instrumentVolume}%</strong>
+                  </span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="150"
+                    step="1"
+                    value={instrumentVolume}
+                    onChange={(e) => setInstrumentVolume(Number(e.target.value))}
+                    disabled={!effectiveBackingTake}
+                  />
+                </label>
+
+                <label className="mixer-slider-group">
+                  <span className="mixer-slider-label">
+                    <span>Noise / Rumble Cut (High-Pass)</span>
+                    <strong>{noiseCutFreq} Hz</strong>
+                  </span>
+                  <input
+                    type="range"
+                    min="20"
+                    max="250"
+                    step="5"
+                    value={noiseCutFreq}
+                    onChange={(e) => setNoiseCutFreq(Number(e.target.value))}
+                  />
+                </label>
+
+                <label className="mixer-slider-group">
+                  <span className="mixer-slider-label">
+                    <span>Tone / EQ (Warmth ↔ Bright)</span>
+                    <strong>
+                      {mixerTone > 0 ? `+${mixerTone}` : mixerTone} dB
+                    </strong>
+                  </span>
+                  <input
+                    type="range"
+                    min="-10"
+                    max="10"
+                    step="1"
+                    value={mixerTone}
+                    onChange={(e) => setMixerTone(Number(e.target.value))}
+                  />
+                </label>
+
+                <label className="mixer-slider-group">
+                  <span className="mixer-slider-label">
+                    <span>Reverb (Room Wash)</span>
+                    <strong>{mixerReverb}%</strong>
+                  </span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="80"
+                    step="1"
+                    value={mixerReverb}
+                    onChange={(e) => setMixerReverb(Number(e.target.value))}
+                  />
+                </label>
+
+                <label className="mixer-slider-group">
+                  <span className="mixer-slider-label">
+                    <span>Echo / Delay</span>
+                    <strong>{mixerEcho}%</strong>
+                  </span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="80"
+                    step="1"
+                    value={mixerEcho}
+                    onChange={(e) => setMixerEcho(Number(e.target.value))}
+                  />
+                </label>
+
+                <div className="mixer-actions-row">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={resetMixerSettings}
+                    disabled={isBouncingMix}
+                  >
+                    <RotateCcw size={14} /> Reset
+                  </button>
+
+                  {activeTake && !isBouncingMix && (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={handleSaveMixedTake}
+                    >
+                      <Save size={14} />
+                      {mixSavedNotice ? "Mixed Take Saved!" : "Save Mixed Take"}
+                    </button>
+                  )}
+
+                  {isBouncingMix && (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={stopBounceEarly}
+                    >
+                      <Square size={14} /> Stop &amp; Save Now
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {activeProduceFeature === "reference" && (
               <div className="tool-box">
                 <h3>
                   <ListMusic size={15} /> Progression ({activeSong.musicalKey})
@@ -2149,6 +3086,14 @@ export default function App() {
                 <div className="header-actions">
                   <button
                     type="button"
+                    className="btn-secondary"
+                    onClick={() => setView("produce")}
+                  >
+                    <Disc3 size={14} /> Produce Music
+                  </button>
+
+                  <button
+                    type="button"
                     className="btn-primary"
                     onClick={toggleCompilationPlayPause}
                   >
@@ -2162,6 +3107,20 @@ export default function App() {
                       </>
                     )}
                   </button>
+
+                  {activeTake && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => handleDownloadMp3(activeTake)}
+                      disabled={exportingTakeId === activeTake.id}
+                    >
+                      <Download size={14} />
+                      {exportingTakeId === activeTake.id
+                        ? "MP3..."
+                        : "Download .MP3"}
+                    </button>
+                  )}
 
                   <button
                     type="button"
